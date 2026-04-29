@@ -1,3 +1,8 @@
+"""
+情绪感知音乐伴侣 - FastAPI主应用
+集成数据库持久化、缓存和优化的推荐算法
+"""
+
 import os
 import sys
 import logging
@@ -10,6 +15,7 @@ import cv2
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
 import uvicorn
 
 from app.config import settings
@@ -23,10 +29,14 @@ from app.models.schemas import (
     HealthCheckResponse,
     EmotionEnum
 )
+from app.models.session import get_db, get_db_manager
 from app.services.emotion_detection import get_emotion_detector
 from app.services.emotion_analysis import get_emotion_analyzer
-from app.services.recommendation import get_recommendation_service
-from app.services.reinforcement_learning import get_rl_service
+from app.services.business_logic import (
+    RecommendationServiceV2, UserService,
+    EmotionHistoryService, RLServiceV2
+)
+from app.services.cache import get_cache_service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -37,7 +47,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="基于情绪感知的智能音乐推荐系统"
+    description="基于情绪感知的智能音乐推荐系统 - 支持数据库持久化、缓存和优化的推荐算法"
 )
 
 app.add_middleware(
@@ -49,20 +59,109 @@ app.add_middleware(
 )
 
 
+@app.on_event("startup")
+async def startup_event():
+    logger.info("Starting up the application...")
+    
+    try:
+        db_manager = get_db_manager()
+        db_manager.initialize()
+        
+        if db_manager.test_connection():
+            logger.info("Database connection successful")
+        else:
+            logger.warning("Database connection test failed")
+    except Exception as e:
+        logger.error(f"Database initialization error: {e}")
+    
+    try:
+        cache = get_cache_service()
+        cache.initialize()
+        logger.info("Cache service initialized")
+    except Exception as e:
+        logger.error(f"Cache initialization error: {e}")
+    
+    try:
+        emotion_detector = get_emotion_detector()
+        emotion_detector.initialize()
+        logger.info("Emotion detector initialized")
+    except Exception as e:
+        logger.error(f"Emotion detector initialization error: {e}")
+    
+    logger.info(f"{settings.PROJECT_NAME} v{settings.VERSION} started successfully")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    logger.info("Shutting down the application...")
+    
+    try:
+        db_manager = get_db_manager()
+        db_manager.dispose()
+        logger.info("Database connections disposed")
+    except Exception as e:
+        logger.error(f"Shutdown error: {e}")
+
+
 @app.get("/health", response_model=HealthCheckResponse)
-async def health_check():
+async def health_check(db: Session = Depends(get_db)):
+    db_status = "healthy"
+    cache_status = "healthy"
+    
+    try:
+        from sqlalchemy import text
+        db.execute(text("SELECT 1"))
+    except Exception as e:
+        logger.warning(f"Health check - database error: {e}")
+        db_status = "unhealthy"
+    
+    try:
+        cache = get_cache_service()
+        cache_stats = cache.get_stats()
+    except Exception as e:
+        logger.warning(f"Health check - cache error: {e}")
+        cache_status = "unhealthy"
+    
     return HealthCheckResponse(
-        status="healthy",
+        status="healthy" if db_status == "healthy" and cache_status == "healthy" else "degraded",
         version=settings.VERSION,
         timestamp=datetime.now()
     )
 
 
+@app.get("/api/v1/health/detailed")
+async def detailed_health_check():
+    try:
+        db_manager = get_db_manager()
+        db_stats = db_manager.test_connection()
+        
+        cache = get_cache_service()
+        cache_stats = cache.get_stats()
+        
+        return {
+            "status": "healthy",
+            "version": settings.VERSION,
+            "timestamp": datetime.now(),
+            "database": {
+                "connected": db_stats,
+                "url": settings.DATABASE_URL.replace("://", "://***:***@")
+            },
+            "cache": cache_stats
+        }
+    except Exception as e:
+        logger.error(f"Detailed health check error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/v1/emotion/detect", response_model=EmotionDetectionResponse)
-async def detect_emotion(request: EmotionDetectionRequest):
+async def detect_emotion(
+    request: EmotionDetectionRequest,
+    db: Session = Depends(get_db)
+):
     try:
         emotion_detector = get_emotion_detector()
         emotion_analyzer = get_emotion_analyzer()
+        emotion_history_service = EmotionHistoryService(db)
         
         if request.use_camera:
             cap = cv2.VideoCapture(settings.CAMERA_INDEX)
@@ -108,6 +207,20 @@ async def detect_emotion(request: EmotionDetectionRequest):
         
         analysis_result = emotion_analyzer.get_combined_analysis(detection_result)
         
+        try:
+            emotion_history_service.record_emotion(
+                user_id=None,
+                emotion=analysis_result["primary_emotion"],
+                confidence=analysis_result["confidence"],
+                emotion_probabilities=analysis_result["emotion_probabilities"],
+                valence=analysis_result["emotion_dimensions"].get("valence"),
+                arousal=analysis_result["emotion_dimensions"].get("arousal"),
+                intensity=analysis_result.get("emotion_intensity"),
+                source="camera"
+            )
+        except Exception as e:
+            logger.warning(f"Failed to record emotion history: {e}")
+        
         return EmotionDetectionResponse(
             success=True,
             emotion=analysis_result["primary_emotion"],
@@ -124,11 +237,14 @@ async def detect_emotion(request: EmotionDetectionRequest):
 
 
 @app.post("/api/v1/recommendation/generate", response_model=MusicRecommendationResponse)
-async def generate_recommendation(request: MusicRecommendationRequest):
+async def generate_recommendation(
+    request: MusicRecommendationRequest,
+    db: Session = Depends(get_db)
+):
     try:
-        recommendation_service = get_recommendation_service()
+        recommendation_service = RecommendationServiceV2(db)
         emotion_analyzer = get_emotion_analyzer()
-        rl_service = get_rl_service()
+        rl_service = RLServiceV2(db)
         
         music_criteria = emotion_analyzer.get_music_criteria(request.emotion.value)
         
@@ -155,10 +271,13 @@ async def generate_recommendation(request: MusicRecommendationRequest):
 
 
 @app.post("/api/v1/recommendation/feedback", response_model=UserFeedbackResponse)
-async def record_feedback(request: UserFeedbackRequest):
+async def record_feedback(
+    request: UserFeedbackRequest,
+    db: Session = Depends(get_db)
+):
     try:
-        recommendation_service = get_recommendation_service()
-        rl_service = get_rl_service()
+        recommendation_service = RecommendationServiceV2(db)
+        rl_service = RLServiceV2(db)
         
         if request.action not in ["like", "dislike", "skip", "play_complete"]:
             raise HTTPException(
@@ -173,10 +292,10 @@ async def record_feedback(request: UserFeedbackRequest):
             user_id=request.user_id
         )
         
-        history = recommendation_service.recommendation_history.get(
-            request.recommendation_id
-        )
-        emotion = history.get("emotion") if history else "neutral"
+        from app.repositories.repositories import RecommendationRepository
+        rec_repo = RecommendationRepository(db)
+        recommendation = rec_repo.get_by_id(request.recommendation_id)
+        emotion = recommendation.emotion if recommendation else "neutral"
         
         rl_service.record_feedback(
             emotion=emotion,
@@ -199,36 +318,129 @@ async def record_feedback(request: UserFeedbackRequest):
 
 
 @app.get("/api/v1/stats/emotion-trend")
-async def get_emotion_trend():
+async def get_emotion_trend(
+    user_id: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
     try:
         emotion_analyzer = get_emotion_analyzer()
-        trend = emotion_analyzer.analyze_trend()
-        return trend
+        memory_trend = emotion_analyzer.analyze_trend()
+        
+        if user_id:
+            emotion_history_service = EmotionHistoryService(db)
+            db_trend = emotion_history_service.get_user_emotion_trend(user_id)
+            return {
+                "memory_based": memory_trend,
+                "database_based": db_trend
+            }
+        
+        return memory_trend
     except Exception as e:
         logger.error(f"情绪趋势获取错误: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"获取情绪趋势失败: {str(e)}")
 
 
 @app.get("/api/v1/stats/rl-stats")
-async def get_rl_stats(user_id: Optional[str] = None):
+async def get_rl_stats(
+    user_id: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
     try:
-        rl_service = get_rl_service()
-        stats = rl_service.get_learning_stats(user_id)
-        return stats
+        rl_service = RLServiceV2(db)
+        stats = rl_service.get_stats(user_id)
+        
+        from app.services.reinforcement_learning import get_rl_service
+        legacy_rl = get_rl_service()
+        legacy_stats = legacy_rl.get_learning_stats(user_id)
+        
+        return {
+            "v2_database_based": stats,
+            "legacy_memory_based": legacy_stats
+        }
     except Exception as e:
         logger.error(f"RL统计获取错误: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"获取RL统计失败: {str(e)}")
 
 
-@app.get("/api/v1/user/history/{user_id}")
-async def get_user_history(user_id: str):
+@app.get("/api/v1/stats/recommendation")
+async def get_recommendation_stats(
+    db: Session = Depends(get_db)
+):
     try:
-        recommendation_service = get_recommendation_service()
-        history = recommendation_service.get_user_history(user_id)
-        return history
+        recommendation_service = RecommendationServiceV2(db)
+        stats = recommendation_service.get_stats()
+        return stats
+    except Exception as e:
+        logger.error(f"推荐统计获取错误: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"获取推荐统计失败: {str(e)}")
+
+
+@app.get("/api/v1/user/history/{user_id}")
+async def get_user_history(
+    user_id: str,
+    db: Session = Depends(get_db)
+):
+    try:
+        user_service = UserService(db)
+        profile = user_service.get_user_profile(user_id)
+        
+        from app.repositories.repositories import UserRatingRepository, UserInteractionRepository
+        rating_repo = UserRatingRepository(db)
+        interaction_repo = UserInteractionRepository(db)
+        
+        ratings = rating_repo.get_user_ratings(user_id)
+        interactions = interaction_repo.get_by_user(user_id)
+        
+        return {
+            "profile": profile,
+            "ratings": [r.to_dict() for r in ratings],
+            "interactions": [i.to_dict() for i in interactions]
+        }
     except Exception as e:
         logger.error(f"用户历史获取错误: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"获取用户历史失败: {str(e)}")
+
+
+@app.get("/api/v1/recommendation/popular")
+async def get_popular_recommendations(
+    emotion: Optional[str] = None,
+    limit: int = 10,
+    db: Session = Depends(get_db)
+):
+    try:
+        recommendation_service = RecommendationServiceV2(db)
+        popular = recommendation_service.get_popular_recommendations(emotion, limit)
+        return {
+            "emotion": emotion,
+            "recommendations": popular,
+            "count": len(popular)
+        }
+    except Exception as e:
+        logger.error(f"热门推荐获取错误: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"获取热门推荐失败: {str(e)}")
+
+
+@app.post("/api/v1/user/create")
+async def create_user(
+    user_id: str,
+    username: Optional[str] = None,
+    email: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    try:
+        user_service = UserService(db)
+        user = user_service.get_or_create_user(
+            user_id,
+            username=username,
+            email=email
+        )
+        return {
+            "success": True,
+            "user": user.to_dict()
+        }
+    except Exception as e:
+        logger.error(f"用户创建错误: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"创建用户失败: {str(e)}")
 
 
 if __name__ == "__main__":

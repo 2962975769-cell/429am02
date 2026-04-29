@@ -5,7 +5,7 @@ from typing import List, Optional
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "情绪感知音乐伴侣"
-    VERSION: str = "1.0.0"
+    VERSION: str = "2.0.0"
     API_PREFIX: str = "/api/v1"
     
     SPOTIFY_CLIENT_ID: Optional[str] = None
@@ -38,6 +38,21 @@ class Settings(BaseSettings):
     FRAME_HEIGHT: int = 480
     
     DATABASE_URL: str = "sqlite:///./data/music_app.db"
+    
+    DB_POOL_SIZE: int = 5
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 30
+    DB_ECHO: bool = False
+    
+    REDIS_URL: Optional[str] = None
+    CACHE_DEFAULT_TTL: int = 300
+    CACHE_USER_TTL: int = 600
+    CACHE_RECOMMENDATION_TTL: int = 120
+    CACHE_POPULAR_TTL: int = 600
+    
+    CF_MIN_SIMILARITY: float = 0.3
+    CF_NEIGHBORS_COUNT: int = 20
+    CF_RECOMMENDATIONS_COUNT: int = 50
     
     class Config:
         env_file = ".env"
